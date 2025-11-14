@@ -328,7 +328,7 @@ with st.sidebar.expander("Parâmetros do RAG", expanded=False):
 # UI — Entrada JSON
 # =========================
 st.header("DR.M — Petições com RAG (entrada JSON estruturada)")
-st.markdown("Cole abaixo o JSON gerado pela sua 'colega estruturada'.")
+st.markdown("Cole abaixo o JSON estruturado'.")
 
 example_json = """{
   "case_data": {

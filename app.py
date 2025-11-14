@@ -3,18 +3,17 @@ import io
 import json
 import re
 import uuid
-from typing import List, Dict, Any
+import base64
+from typing import List, Dict, Any, Optional
 
 import streamlit as st
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 # --- NLP / IR ---
 import numpy as np
 from sentence_transformers import SentenceTransformer
 import faiss
 from rank_bm25 import BM25Okapi
-from rapidfuzz import fuzz
-from unidecode import unidecode
 
 # --- PDF / DOCX / PDF Export ---
 import pdfplumber
@@ -30,7 +29,7 @@ import httpx
 # =========================
 # Config & Secrets
 # =========================
-st.set_page_config(page_title="DR.M — Petições com RAG", layout="wide")
+st.set_page_config(page_title="DR.M — Petições com RAG (JSON)", layout="wide")
 
 # Provider & Models
 DEFAULT_PROVIDER = st.secrets.get("LLM_PROVIDER", os.getenv("LLM_PROVIDER", "sabia")).lower()
@@ -41,7 +40,10 @@ SABIA_BASE_URL = st.secrets.get("SABIA_BASE_URL", os.getenv("SABIA_BASE_URL", ""
 MODEL_GPT = st.secrets.get("MODEL_GPT", os.getenv("MODEL_GPT", "gpt-4o-mini"))
 MODEL_SABIA = st.secrets.get("MODEL_SABIA", os.getenv("MODEL_SABIA", "sabia-3.1"))
 
-EMBEDDING_MODEL = st.secrets.get("EMBEDDING_MODEL", os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2"))
+EMBEDDING_MODEL = st.secrets.get(
+    "EMBEDDING_MODEL",
+    os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+)
 
 # RAG params
 CHUNK_SIZE = int(st.secrets.get("CHUNK_SIZE", os.getenv("CHUNK_SIZE", 1100)))
@@ -49,31 +51,51 @@ CHUNK_OVERLAP = int(st.secrets.get("CHUNK_OVERLAP", os.getenv("CHUNK_OVERLAP", 2
 TOP_K = int(st.secrets.get("TOP_K", os.getenv("TOP_K", 6)))
 USE_BM25 = (str(st.secrets.get("USE_BM25", os.getenv("USE_BM25", "true"))).lower() == "true")
 
-TEMP_WRITER = float(st.secrets.get("TEMP_WRITER", os.getenv("TEMP_WRITER", 0.4)))
-TEMP_REVIEW_MERIT = float(st.secrets.get("TEMP_REVIEW_MERIT", os.getenv("TEMP_REVIEW_MERIT", 0.2)))
-TEMP_REVIEW_PROC = float(st.secrets.get("TEMP_REVIEW_PROC", os.getenv("TEMP_REVIEW_PROC", 0.1)))
-TEMP_REVIEW_FORMAT = float(st.secrets.get("TEMP_REVIEW_FORMAT", os.getenv("TEMP_REVIEW_FORMAT", 0.2)))
-
 # =========================
-# Models de dados
+# Novos modelos de dados (JSON estruturado)
 # =========================
-class Party(BaseModel):
-    nome: str
-    tipo: str = Field(description="Pessoa Física ou Jurídica")
-    cpf_cnpj: str | None = None
-    endereco: str | None = None
-    email: str | None = None
+class CaseParty(BaseModel):
+    role: str                      # "plaintiff" ou "defendant"
+    name: str
+    person_type: str               # "PF" ou "PJ"
+    id: Optional[str] = None       # CPF/CNPJ
+    address: Optional[str] = None
+    emails: Optional[List[str]] = None
 
-class CaseInfo(BaseModel):
-    foro_comarca: str
-    area: str = "Cível"
-    autor: Party
-    reu: Party
-    causa_de_pedir: str
-    pedidos: List[str]
-    valor_da_causa: str | None = None
-    urgencia: bool = False
-    observacoes: str | None = None
+class Claim(BaseModel):
+    title: str
+    type: str
+    details: Optional[str] = None
+
+class CaseValue(BaseModel):
+    currency: str
+    value: float
+
+class CaseData(BaseModel):
+    forum: str
+    parties: List[CaseParty]
+    facts_summary: str
+    claims: List[Claim]
+    case_value: Optional[CaseValue] = None
+    urgency: bool = False
+
+class AgentConfig(BaseModel):
+    temperature: float = 0.4
+
+class Agents(BaseModel):
+    writer: AgentConfig
+    reviewer_merit: AgentConfig
+    reviewer_proc: AgentConfig
+    reviewer_format: AgentConfig
+
+class Attachment(BaseModel):
+    filename: str
+    content: str        # PDF em base64
+
+class StructuredInput(BaseModel):
+    case_data: CaseData
+    agents: Agents
+    attachments: List[Attachment] = []
 
 # =========================
 # Utils
@@ -87,7 +109,8 @@ def chunk_text(text: str, size: int, overlap: int) -> List[str]:
     while start < len(words):
         end = min(len(words), start + size)
         chunks.append(" ".join(words[start:end]))
-        if end == len(words): break
+        if end == len(words):
+            break
         start = max(0, end - overlap)
     return chunks
 
@@ -97,17 +120,21 @@ def read_pdf_text(file_bytes: bytes) -> str:
         reader = PdfReader(io.BytesIO(file_bytes))
         txt = "\n".join((page.extract_text() or "") for page in reader.pages)
         txt = normalize_text(txt)
-        if txt: return txt
+        if txt:
+            return txt
     except Exception:
         pass
+
     # 2) pdfplumber
     try:
         with pdfplumber.open(io.BytesIO(file_bytes)) as pdf:
             txt = "\n".join((pg.extract_text() or "") for pg in pdf.pages)
         txt = normalize_text(txt)
-        if txt: return txt
+        if txt:
+            return txt
     except Exception:
         pass
+
     # 3) Sem OCR no Cloud por padrão
     return ""
 
@@ -127,7 +154,9 @@ class VectorIndex:
         self.bm25 = BM25Okapi(tokenized)
 
     def add(self, texts: List[str], metas: List[Dict[str, Any]]):
-        embs = self.model.encode(texts, convert_to_numpy=True, normalize_embeddings=True).astype(np.float32)
+        embs = self.model.encode(
+            texts, convert_to_numpy=True, normalize_embeddings=True
+        ).astype(np.float32)
         if self.index is None:
             self.index = faiss.IndexFlatIP(self.emb_dim)
         self.index.add(embs)
@@ -141,12 +170,16 @@ class VectorIndex:
     def search(self, query: str, top_k: int) -> List[Dict[str, Any]]:
         if not self.doc_meta or self.index is None:
             return []
-        q = self.model.encode([query], convert_to_numpy=True, normalize_embeddings=True).astype(np.float32)
+        q = self.model.encode(
+            [query], convert_to_numpy=True, normalize_embeddings=True
+        ).astype(np.float32)
         D, I = self.index.search(q, min(top_k, len(self.doc_meta)))
         vec_res = []
         for score, idx in zip(D[0].tolist(), I[0].tolist()):
-            if idx < 0: continue
-            meta = dict(self.doc_meta[idx]); meta["score_vec"] = float(score)
+            if idx < 0:
+                continue
+            meta = dict(self.doc_meta[idx])
+            meta["score_vec"] = float(score)
             vec_res.append(meta)
 
         if USE_BM25 and self.bm25 is not None:
@@ -165,7 +198,9 @@ class VectorIndex:
                     r["score_vec"] = 0.0
                     r["score_fused"] = float(bm_norm[idx])
                     fused[idx] = r
-            return sorted(fused.values(), key=lambda x: x["score_fused"], reverse=True)[:top_k]
+            return sorted(
+                fused.values(), key=lambda x: x["score_fused"], reverse=True
+            )[:top_k]
         return vec_res[:top_k]
 
 # =========================
@@ -181,13 +216,15 @@ def sabia_chat(messages: List[LLMMessage], model: str, temperature: float, max_t
     if not base.startswith("http"):
         base = "https://" + base
     if not base or not key:
-        raise RuntimeError("Configure SABIA_BASE_URL e SABIA_API_KEY em st.secrets ou variáveis de ambiente.")
+        raise RuntimeError(
+            "Configure SABIA_BASE_URL e SABIA_API_KEY em st.secrets ou variáveis de ambiente."
+        )
     headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
     payload = {
         "model": model,
         "messages": [m.model_dump() for m in messages],
         "temperature": temperature,
-        "max_tokens": max_tokens
+        "max_tokens": max_tokens,
     }
     with httpx.Client(timeout=120) as c:
         r = c.post(base, headers=headers, json=payload)
@@ -199,7 +236,6 @@ def sabia_chat(messages: List[LLMMessage], model: str, temperature: float, max_t
         return json.dumps(data, ensure_ascii=False)
 
 def openai_chat(messages: List[LLMMessage], model: str, temperature: float, max_tokens: int) -> str:
-    # sem o SDK — usando REST via httpx para evitar dependência extra
     key = (OPENAI_API_KEY or "").strip()
     if not key:
         raise RuntimeError("Configure OPENAI_API_KEY em st.secrets ou variável de ambiente.")
@@ -208,7 +244,7 @@ def openai_chat(messages: List[LLMMessage], model: str, temperature: float, max_
         "model": model,
         "messages": [m.model_dump() for m in messages],
         "temperature": temperature,
-        "max_tokens": max_tokens
+        "max_tokens": max_tokens,
     }
     url = "https://api.openai.com/v1/chat/completions"
     with httpx.Client(timeout=120) as c:
@@ -280,164 +316,271 @@ Responda com o **texto final formatado**, sem comentários.
 # UI — Sidebar
 # =========================
 st.sidebar.title("Configurações")
-provider = st.sidebar.selectbox("Provider", ["sabia", "gpt"], index=0 if DEFAULT_PROVIDER=="sabia" else 1)
+provider = st.sidebar.selectbox(
+    "Provider", ["sabia", "gpt"], index=0 if DEFAULT_PROVIDER == "sabia" else 1
+)
 st.sidebar.caption("Chaves devem estar em st.secrets ou variáveis de ambiente.")
 
-with st.sidebar.expander("Parâmetros do Modelo", expanded=False):
-    st.write("Temperaturas")
-    t_writer = st.slider("Writer", 0.0, 1.0, float(TEMP_WRITER), 0.05)
-    t_merit  = st.slider("Revisor Mérito", 0.0, 1.0, float(TEMP_REVIEW_MERIT), 0.05)
-    t_proc   = st.slider("Revisor Proced.", 0.0, 1.0, float(TEMP_REVIEW_PROC), 0.05)
-    t_format = st.slider("Revisor Formatação", 0.0, 1.0, float(TEMP_REVIEW_FORMAT), 0.05)
-    top_k    = st.slider("TOP_K (RAG)", 1, 12, int(TOP_K), 1)
+with st.sidebar.expander("Parâmetros do RAG", expanded=False):
+    top_k = st.slider("TOP_K (RAG)", 1, 12, int(TOP_K), 1)
 
 # =========================
-# UI — Passo 1: Partes
+# UI — Entrada JSON
 # =========================
-st.header("DR.M — Petições com RAG")
-st.subheader("Passo 1 — Dados das Partes e Foro")
+st.header("DR.M — Petições com RAG (entrada JSON estruturada)")
+st.markdown("Cole abaixo o JSON gerado pela sua 'colega estruturada'.")
 
-col1, col2 = st.columns(2)
-with col1:
-    autor_nome = st.text_input("Autor — Nome", value="Ricardo da Silva Santos")
-    autor_tipo = st.selectbox("Autor — Tipo", ["Pessoa Física", "Pessoa Jurídica"], index=0)
-    autor_doc  = st.text_input("Autor — CPF/CNPJ", value="000.000.000-00")
-    autor_end  = st.text_input("Autor — Endereço", value="Endereço do Autor, Goiânia/GO")
-    autor_email= st.text_input("Autor — E-mail", value="")
-with col2:
-    reu_nome = st.text_input("Réu — Nome", value="Operadora XYZ Saúde S.A.")
-    reu_tipo = st.selectbox("Réu — Tipo", ["Pessoa Jurídica", "Pessoa Física"], index=0)
-    reu_doc  = st.text_input("Réu — CNPJ/CPF", value="00.000.000/0001-00")
-    reu_end  = st.text_input("Réu — Endereço", value="Sede da Operadora, São Paulo/SP")
-    reu_email= st.text_input("Réu — E-mail", value="")
+example_json = """{
+  "case_data": {
+    "forum": "Comarca de São Paulo - Foro Central Cível",
+    "parties": [
+      {
+        "role": "plaintiff",
+        "name": "João da Silva",
+        "person_type": "PF",
+        "id": "123.456.789-00",
+        "address": "Rua das Flores, 123, Bairro Jardim, São Paulo/SP",
+        "emails": ["joao.silva@email.com"]
+      },
+      {
+        "role": "plaintiff",
+        "name": "Maria Souza",
+        "person_type": "PF",
+        "id": "987.654.321-00",
+        "address": "Av. Paulista, 456, Bela Vista, São Paulo/SP",
+        "emails": ["maria.souza@email.com"]
+      },
+      {
+        "role": "defendant",
+        "name": "Banco Financeiro S/A",
+        "person_type": "PJ",
+        "id": "12.345.678/0001-99",
+        "address": "Av. das Nações, 1000, Centro, São Paulo/SP",
+        "emails": ["contato@bancofinanceiro.com.br", "juridico@bancofinanceiro.com.br"]
+      }
+    ],
+    "facts_summary": "Os autores foram indevidamente cobrados por um empréstimo não contratado junto ao banco réu, resultando em restrição indevida nos órgãos de crédito e abalo moral.",
+    "claims": [
+      {
+        "title": "Indenização por Danos Morais",
+        "type": "danos_morais",
+        "details": "Os autores sofreram constrangimento e abalo de crédito em razão da inscrição indevida de seus nomes nos órgãos de proteção ao crédito, requerendo indenização de R$ 10.000,00 para cada autor."
+      },
+      {
+        "title": "Declaração de Inexistência de Débito",
+        "type": "declaratoria",
+        "details": "Requer-se que seja declarada a inexistência do contrato de empréstimo e, por consequência, do débito cobrado pelo banco réu."
+      },
+      {
+        "title": "Tutela de Urgência",
+        "type": "obrigacao_de_fazer",
+        "details": "Solicita-se, liminarmente, a exclusão imediata dos nomes dos autores dos cadastros de inadimplentes, até decisão final do processo."
+      }
+    ],
+    "case_value": {
+      "currency": "BRL",
+      "value": 20000
+    },
+    "urgency": true
+  },
+  "agents": {
+    "writer": {
+      "temperature": 0.7
+    },
+    "reviewer_merit": {
+      "temperature": 0.6
+    },
+    "reviewer_proc": {
+      "temperature": 0.5
+    },
+    "reviewer_format": {
+      "temperature": 0.4
+    }
+  },
+  "attachments": [
+    {
+      "filename": "comprovante_negativacao.pdf",
+      "content": "BASE64_DO_PDF_AQUI"
+    }
+  ]
+}"""
 
-foro = st.text_input("Foro/Comarca", value="Foro Central de Goiânia/GO")
-area = st.text_input("Área", value="Cível/Consumidor")
+json_input = st.text_area(
+    "JSON do caso",
+    value=example_json,
+    height=500
+)
 
-# =========================
-# Passo 2: Motivo e Pedidos
-# =========================
-st.subheader("Passo 2 — Motivo/Resumo e Pedidos")
-causa = st.text_area("Causa de Pedir (resumo objetivo do caso)", height=140,
-                     value="Negativa injustificada de cobertura de tratamento prescrito por médico especialista; urgência comprovada por laudos.")
-pedidos_raw = st.text_area("Pedidos (um por linha)", height=120,
-                           value="Tutela de urgência para cobertura imediata\nCobertura integral do tratamento, exames e insumos\nDanos morais\nInversão do ônus da prova (art. 6º, VIII, CDC)\nCitação da ré")
-valor_causa = st.text_input("Valor da Causa", value="R$ 50.000,00")
-urgencia = st.checkbox("Há urgência (tutela)?", value=True)
-obs = st.text_area("Observações (opcional)", height=80, value="")
-
-# =========================
-# Passo 3: Documentos
-# =========================
-st.subheader("Passo 3 — Upload de Documentos (PDFs)")
-files = st.file_uploader("Envie jurisprudência, legislação, contratos ou peças anteriores (PDFs, multi-upload)", type=["pdf"], accept_multiple_files=True)
-st.caption("Dica: PDFs com ‘texto selecionável’ melhoram o RAG. OCR não está habilitado no Cloud por padrão.")
-
-# =========================
-# Botão principal
-# =========================
-go = st.button("Gerar Petição")
+go = st.button("Gerar Petição a partir do JSON")
 
 # =========================
 # Execução
 # =========================
 if go:
-    with st.spinner("Processando..."):
-        # Monta CaseInfo
-        info = CaseInfo(
-            foro_comarca=foro, area=area,
-            autor=Party(nome=autor_nome, tipo=autor_tipo, cpf_cnpj=autor_doc, endereco=autor_end, email=autor_email or None),
-            reu=Party(nome=reu_nome, tipo=reu_tipo, cpf_cnpj=reu_doc, endereco=reu_end, email=reu_email or None),
-            causa_de_pedir=causa,
-            pedidos=[normalize_text(p) for p in (pedidos_raw.splitlines() if pedidos_raw else []) if normalize_text(p)],
-            valor_da_causa=valor_causa or None,
-            urgencia=bool(urgencia),
-            observacoes=obs or None
-        )
+    # 1) Parse do JSON
+    try:
+        structured = StructuredInput.model_validate_json(json_input)
+    except ValidationError as e:
+        st.error("JSON inválido. Verifique o formato.")
+        st.code(e.json(), language="json")
+        st.stop()
+    except Exception as e:
+        st.error(f"Erro ao analisar JSON: {e}")
+        st.stop()
 
-        # Ingestão → Index
+    case = structured.case_data
+    agents = structured.agents
+    attachments = structured.attachments
+
+    t_writer = agents.writer.temperature
+    t_merit = agents.reviewer_merit.temperature
+    t_proc = agents.reviewer_proc.temperature
+    t_format = agents.reviewer_format.temperature
+
+    with st.spinner("Processando..."):
+        # 2) Ingestão → Index (RAG) a partir de attachments base64
         vindex = VectorIndex(EMBEDDING_MODEL)
         all_passages: List[Dict[str, Any]] = []
-        if files:
-            for f in files:
-                b = f.read()
+        anexos_nomes: List[str] = []
+
+        if attachments:
+            for att in attachments:
+                try:
+                    b = base64.b64decode(att.content)
+                except Exception:
+                    st.warning(f"Falha ao decodificar base64 de: {att.filename}")
+                    continue
+
                 txt = read_pdf_text(b)
                 if not txt:
-                    st.warning(f"Sem texto extraído de: {f.name} (OCR não habilitado).")
+                    st.warning(f"Sem texto extraído de: {att.filename} (OCR não habilitado).")
                     continue
+
                 chunks = chunk_text(txt, CHUNK_SIZE, CHUNK_OVERLAP)
                 metas = []
                 for i, ch in enumerate(chunks):
                     metas.append({
-                        "doc_path": f.name,
-                        "chunk_id": f"{f.name}#chunk={i}",
+                        "doc_path": att.filename,
+                        "chunk_id": f"{att.filename}#chunk={i}",
                         "text": ch,
                         "idx": len(vindex.doc_meta) + i
                     })
                 vindex.add([m["text"] for m in metas], metas)
                 all_passages.extend(metas)
+                anexos_nomes.append(att.filename)
         else:
-            st.info("Nenhum PDF enviado — a peça será gerada sem citações a documentos anexos.")
+            st.info("Nenhum attachment enviado — a peça será gerada sem citações a documentos anexos.")
 
-        # Pesquisa (RAG)
-        query = info.causa_de_pedir + " " + " ".join(info.pedidos)
+        # 3) Query para RAG
+        claims_texts = []
+        for c in case.claims:
+            base = c.title
+            if c.details:
+                base += f": {c.details}"
+            claims_texts.append(normalize_text(base))
+
+        query = case.facts_summary + " " + " ".join(claims_texts)
         passages = vindex.search(query, top_k=top_k) if vindex.doc_meta else []
 
-        # Writer
+        # 4) Montagem do RESUMO textual
+        plaintiffs = [p for p in case.parties if p.role.lower() == "plaintiff"]
+        defendants = [p for p in case.parties if p.role.lower() == "defendant"]
+
+        def fmt_party(p: CaseParty) -> str:
+            tipo = "Pessoa Física" if p.person_type == "PF" else "Pessoa Jurídica"
+            doc_id = p.id or "-"
+            addr = p.address or "-"
+            return f"{p.name} ({tipo})  CPF/CNPJ: {doc_id}  ENDEREÇO: {addr}"
+
+        autores_txt = "\n".join(f"- {fmt_party(p)}" for p in plaintiffs) or "-"
+        reus_txt = "\n".join(f"- {fmt_party(p)}" for p in defendants) or "-"
+
+        if case.case_value:
+            valor_causa_str = f"{case.case_value.currency} {case.case_value.value}"
+        else:
+            valor_causa_str = "-"
+
         resumo = f"""
-FORO/COMARCA: {info.foro_comarca}
-ÁREA: {info.area}
+FORO/COMARCA: {case.forum}
+ÁREA: Não especificada
 
-AUTOR: {info.autor.nome} ({info.autor.tipo})  CPF/CNPJ: {info.autor.cpf_cnpj or '-'}
-ENDEREÇO AUTOR: {info.autor.endereco or '-'}
+AUTORES:
+{autores_txt}
 
-RÉU: {info.reu.nome} ({info.reu.tipo})  CPF/CNPJ: {info.reu.cpf_cnpj or '-'}
-ENDEREÇO RÉU: {info.reu.endereco or '-'}
+RÉUS:
+{reus_txt}
 
 CAUSA DE PEDIR:
-{info.causa_de_pedir}
+{case.facts_summary}
 
 PEDIDOS:
-- """ + "\n- ".join(info.pedidos) + f"""
+- """ + "\n- ".join(claims_texts) + f"""
 
-VALOR DA CAUSA: {info.valor_da_causa or '-'}
+VALOR DA CAUSA: {valor_causa_str}
 
-URGÊNCIA: {'SIM' if info.urgencia else 'NÃO'}
-OBSERVAÇÕES: {info.observacoes or '-'}
+URGÊNCIA: {'SIM' if case.urgency else 'NÃO'}
 """
-        passages_txt = "\n".join([f"- [{p['chunk_id']}] '{p['doc_path']}': {p['text'][:800]}..." for p in passages]) or "(Nenhum trecho recuperado)"
+
+        passages_txt = "\n".join(
+            [f"- [{p['chunk_id']}] '{p['doc_path']}': {p['text'][:800]}..." for p in passages]
+        ) or "(Nenhum trecho recuperado)"
+
+        # 5) Writer
         draft = llm_chat(
             provider,
-            [LLMMessage(role="system", content=PROMPT_WRITER),
-             LLMMessage(role="user", content=f"RESUMO E DADOS DO CASO:\n{resumo}\n\nTRECHOS RECUPERADOS (use se pertinente):\n{passages_txt}")],
-            temperature=t_writer, max_tokens=2200
+            [
+                LLMMessage(role="system", content=PROMPT_WRITER),
+                LLMMessage(
+                    role="user",
+                    content=(
+                        f"RESUMO E DADOS DO CASO:\n{resumo}\n\n"
+                        f"TRECHOS RECUPERADOS (use se pertinente):\n{passages_txt}"
+                    )
+                )
+            ],
+            temperature=t_writer,
+            max_tokens=2200,
         )
 
-        # Reviewer — Mérito
+        # 6) Reviewer — Mérito
         rev_merit_raw = llm_chat(
             provider,
-            [LLMMessage(role="system", content=PROMPT_REVIEW_MERIT),
-             LLMMessage(role="user", content=draft)],
-            temperature=t_merit, max_tokens=1200
+            [
+                LLMMessage(role="system", content=PROMPT_REVIEW_MERIT),
+                LLMMessage(role="user", content=draft),
+            ],
+            temperature=t_merit,
+            max_tokens=1200,
         )
         try:
             rev_merit = json.loads(rev_merit_raw)
         except Exception:
-            rev_merit = {"issues": [], "suggested_fixes": [], "quality_notes": {"raw": rev_merit_raw[:800]}}
+            rev_merit = {
+                "issues": [],
+                "suggested_fixes": [],
+                "quality_notes": {"raw": rev_merit_raw[:800]},
+            }
 
-        # Reviewer — Procedimento
+        # 7) Reviewer — Procedimento
         rev_proc_raw = llm_chat(
             provider,
-            [LLMMessage(role="system", content=PROMPT_REVIEW_PROC),
-             LLMMessage(role="user", content=draft)],
-            temperature=t_proc, max_tokens=1200
+            [
+                LLMMessage(role="system", content=PROMPT_REVIEW_PROC),
+                LLMMessage(role="user", content=draft),
+            ],
+            temperature=t_proc,
+            max_tokens=1200,
         )
         try:
             rev_proc = json.loads(rev_proc_raw)
         except Exception:
-            rev_proc = {"issues": [], "suggested_fixes": [], "quality_notes": {"raw": rev_proc_raw[:800]}}
+            rev_proc = {
+                "issues": [],
+                "suggested_fixes": [],
+                "quality_notes": {"raw": rev_proc_raw[:800]},
+            }
 
-        # Reviewer — Formatação (3º revisor)
+        # 8) Reviewer — Formatação
         payload_format = f"""
 MINUTA:
 {draft}
@@ -450,9 +593,12 @@ REVISOR PROCEDIMENTO (issues/sugestões):
 """
         final_formatted = llm_chat(
             provider,
-            [LLMMessage(role="system", content=PROMPT_REVIEW_FORMAT),
-             LLMMessage(role="user", content=payload_format)],
-            temperature=t_format, max_tokens=2200
+            [
+                LLMMessage(role="system", content=PROMPT_REVIEW_FORMAT),
+                LLMMessage(role="user", content=payload_format),
+            ],
+            temperature=t_format,
+            max_tokens=2200,
         )
 
         st.success("Petições geradas! Veja abaixo.")
@@ -472,10 +618,12 @@ REVISOR PROCEDIMENTO (issues/sugestões):
         st.subheader("Versão Final (Formatada)")
         st.write(final_formatted)
 
-        # Export DOCX
+        # 9) Export DOCX
         def export_docx(text: str, passages: List[Dict[str, Any]], anexos: List[str]) -> bytes:
             doc = Document()
-            style = doc.styles['Normal']; style.font.name = 'Calibri'; style.font.size = Pt(11)
+            style = doc.styles["Normal"]
+            style.font.name = "Calibri"
+            style.font.size = Pt(11)
             doc.add_heading("Petição — Versão Final", level=1)
             for para in text.split("\n\n"):
                 doc.add_paragraph(para)
@@ -489,14 +637,16 @@ REVISOR PROCEDIMENTO (issues/sugestões):
                 doc.add_heading("Apêndice — Trechos Recuperados (RAG)", level=2)
                 for p in passages:
                     doc.add_paragraph(f"[{p['chunk_id']}] {os.path.basename(p['doc_path'])}")
-                    doc.add_paragraph(p["text"][:1800] + ("..." if len(p["text"])>1800 else ""))
+                    doc.add_paragraph(
+                        p["text"][:1800] + ("..." if len(p["text"]) > 1800 else "")
+                    )
 
             mem = io.BytesIO()
             doc.save(mem)
             mem.seek(0)
             return mem.read()
 
-        # Export PDF simples (texto corrido)
+        # 10) Export PDF simples
         def export_pdf(text: str) -> bytes:
             mem = io.BytesIO()
             c = canvas.Canvas(mem, pagesize=A4)
@@ -506,19 +656,28 @@ REVISOR PROCEDIMENTO (issues/sugestões):
                 if y < 60:
                     c.showPage()
                     y = height - 50
-                c.drawString(x, y, line[:110])  # quebra simples
+                c.drawString(x, y, line[:110])
                 y -= 14
             c.showPage()
             c.save()
             mem.seek(0)
             return mem.read()
 
-        anexos_nomes = [f.name for f in files] if files else []
         docx_bytes = export_docx(final_formatted, passages, anexos_nomes)
-        pdf_bytes  = export_pdf(final_formatted)
+        pdf_bytes = export_pdf(final_formatted)
 
         colD, colE = st.columns(2)
         with colD:
-            st.download_button("⬇️ Baixar DOCX", data=docx_bytes, file_name=f"Peticao_Final_{uuid.uuid4().hex[:8]}.docx", mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document")
+            st.download_button(
+                "⬇️ Baixar DOCX",
+                data=docx_bytes,
+                file_name=f"Peticao_Final_{uuid.uuid4().hex[:8]}.docx",
+                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            )
         with colE:
-            st.download_button("⬇️ Baixar PDF", data=pdf_bytes, file_name=f"Peticao_Final_{uuid.uuid4().hex[:8]}.pdf", mime="application/pdf")
+            st.download_button(
+                "⬇️ Baixar PDF",
+                data=pdf_bytes,
+                file_name=f"Peticao_Final_{uuid.uuid4().hex[:8]}.pdf",
+                mime="application/pdf",
+            )

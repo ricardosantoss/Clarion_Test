@@ -55,10 +55,10 @@ USE_BM25 = (str(st.secrets.get("USE_BM25", os.getenv("USE_BM25", "true"))).lower
 # Novos modelos de dados (JSON estruturado)
 # =========================
 class CaseParty(BaseModel):
-    role: str                      # "plaintiff" ou "defendant"
+    role: str                       # "plaintiff" ou "defendant"
     name: str
-    person_type: str               # "PF" ou "PJ"
-    id: Optional[str] = None       # CPF/CNPJ
+    person_type: str                # "PF" ou "PJ"
+    id: Optional[str] = None        # CPF/CNPJ
     address: Optional[str] = None
     emails: Optional[List[str]] = None
 
@@ -100,6 +100,20 @@ class StructuredInput(BaseModel):
 # =========================
 # Utils
 # =========================
+def clean_json_string(s: str) -> str:
+    """
+    Remove caracteres invisíveis e normaliza a string para evitar erros de JSON.
+    """
+    if not s:
+        return ""
+    # Substitui Non-breaking space (\xa0) por espaço simples
+    s = s.replace("\u00a0", " ").replace(" ", " ")
+    # Substitui aspas curvas por retas
+    s = s.replace("“", '"').replace("”", '"')
+    # Remove zero-width space e outros controles
+    s = s.replace("\u200b", "")
+    return s.strip()
+
 def normalize_text(s: str) -> str:
     return re.sub(r"\s+", " ", (s or "").replace("\x00", "")).strip()
 
@@ -397,12 +411,7 @@ example_json = """{
       "temperature": 0.4
     }
   },
-  "attachments": [
-    {
-      "filename": "comprovante_negativacao.pdf",
-      "content": "BASE64_DO_PDF_AQUI"
-    }
-  ]
+  "attachments": []
 }"""
 
 json_input = st.text_area(
@@ -417,15 +426,22 @@ go = st.button("Gerar Petição a partir do JSON")
 # Execução
 # =========================
 if go:
-    # 1) Parse do JSON
+    # 1) Limpeza e Parse do JSON
     try:
-        structured = StructuredInput.model_validate_json(json_input)
+        # Tenta limpar o JSON antes de validar (remove \xa0 e aspas curvas)
+        cleaned_input = clean_json_string(json_input)
+        structured = StructuredInput.model_validate_json(cleaned_input)
+    
+    except json.JSONDecodeError as e:
+        st.error(f"Erro de Sintaxe no JSON: {e}")
+        st.warning("Verifique se não há vírgulas extras no final de listas ou chaves sem aspas.")
+        st.stop()
     except ValidationError as e:
-        st.error("JSON inválido. Verifique o formato.")
+        st.error("JSON inválido (campos faltando ou tipo incorreto).")
         st.code(e.json(), language="json")
         st.stop()
     except Exception as e:
-        st.error(f"Erro ao analisar JSON: {e}")
+        st.error(f"Erro inesperado ao analisar JSON: {e}")
         st.stop()
 
     case = structured.case_data
